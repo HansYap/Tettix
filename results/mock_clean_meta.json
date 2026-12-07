@@ -1,0 +1,20 @@
+{
+  "run_id": "mock_clean",
+  "engine": "mock",
+  "model": "Qwen/Qwen2.5-7B-Instruct",
+  "precision": "fp16",
+  "mode": "load",
+  "sessions": 8,
+  "turns": 3,
+  "concurrency": 8,
+  "sabotage": false,
+  "strict_json": false,
+  "wall_time_s": 1.528,
+  "total_requests": 24,
+  "ok_requests": 24,
+  "error_requests": 0,
+  "prefix_hits_delta": 23.0,
+  "prefix_queries_delta": 24.0,
+  "prefix_cache_hit_rate": 0.9583,
+  "peak_kv_cache_pct": null
+}

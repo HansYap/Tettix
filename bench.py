@@ -1,0 +1,371 @@
+"""Tyranid Module 3: Async streaming benchmark runner (vLLM, SGLang, and local mock_server).
+
+Offline check (no installs):  python3 bench.py --check
+Live run against mock:        python3 bench.py --url http://127.0.0.1:8000 --run-id mock_clean
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import time
+from collections import defaultdict
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from workload import AgentRequest, build_eval_suite, build_sessions, grade_response
+
+
+@dataclass
+class RequestResult:
+    request_id: str
+    session_id: int
+    turn_idx: int
+    ok: bool
+    status_code: int | None
+    error: str | None
+    ttft_ms: float | None
+    tpot_ms: float | None
+    total_ms: float
+    output_chunks: int
+    prompt_tokens: int | None
+    completion_tokens: int | None
+    raw_text: str
+    eval_pass: bool | None
+    eval_reason: str | None
+
+
+# --- YOUR 3 INTERVIEW-CRITICAL BLANKS (Own Line-by-Line) ---
+
+def parse_sse_delta(line: str) -> str | None:
+    """Extract the streamed text piece from one OpenAI SSE line, or return None.
+
+    
+    """
+    line_strip = line.strip() 
+    if not line_strip.startswith("data:"):
+        return None
+    
+    suffix = line_strip.removeprefix("data:").strip()
+    if suffix == "" or suffix == "[DONE]":
+        return None
+    
+    try:
+        data = json.loads(suffix)
+        choices = data.get("choices")
+        if choices == []:
+            return None
+
+        content = choices[0].get("delta", {}).get("content")
+
+        if isinstance(content, str) and content != "":
+            return content
+        else:
+            return None
+
+    except json.JSONDecodeError:
+        return None
+
+
+def compute_timings(
+    t_start: float,
+    t_first: float | None,
+    t_end: float,
+    chunk_count: int,
+) -> tuple[float | None, float | None, float]:
+    """Convert perf_counter timestamps (seconds) into (ttft_ms, tpot_ms, total_ms).
+
+    """
+    total_ms = (t_end - t_start) * 1000.0
+    if t_first is None or chunk_count <= 0:
+        return (None, None, total_ms)
+    ttft_ms = (t_first - t_start) * 1000.0
+    if chunk_count <= 1:
+        tpot_ms = None
+    else:
+        tpot_ms = ((t_end - t_first) / (chunk_count - 1)) * 1000.0
+    return (ttft_ms, tpot_ms, total_ms)
+
+
+def parse_prometheus_metric(metrics_text: str, metric_name: str) -> float | None:
+    """Find `metric_name` in raw Prometheus `/metrics` text and return its float value.
+
+    
+    """
+    for metrics in metrics_text.splitlines():
+        line = metrics.strip()
+        if not line or line.startswith("#"):
+            continue
+
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+
+        name = parts[0].split("{")[0]
+        if name == metric_name:
+            try:
+                return float(parts[-1])
+            except ValueError:
+                return None
+        
+    return None
+
+
+
+
+# --- ASYNC BENCHMARK ENGINE (Trace High-Level Flow) ---
+
+def _first_metric(metrics_text: str, names: list[str]) -> float | None:
+    for name in names:
+        val = parse_prometheus_metric(metrics_text, name)
+        if val is not None:
+            return val
+    return None
+
+
+def _extract_usage(line: str) -> tuple[int | None, int | None]:
+    stripped = line.strip()
+    if not stripped.startswith("data:"):
+        return (None, None)
+    payload = stripped[5:].strip()
+    if not payload or payload == "[DONE]":
+        return (None, None)
+    try:
+        usage = json.loads(payload).get("usage")
+    except json.JSONDecodeError:
+        return (None, None)
+    if not isinstance(usage, dict):
+        return (None, None)
+    return (usage.get("prompt_tokens"), usage.get("completion_tokens"))
+
+
+async def _fetch_metrics(client: Any, base_url: str) -> str:
+    try:
+        resp = await client.get(f"{base_url}/metrics", timeout=5.0)
+        return resp.text if resp.status_code == 200 else ""
+    except Exception:
+        return ""
+
+
+async def send_one(
+    client: Any,
+    base_url: str,
+    model: str,
+    req: AgentRequest,
+    sem: asyncio.Semaphore,
+) -> RequestResult:
+    """Send one streaming chat request, time TTFT/TPOT, and isolate failures."""
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": req.messages,
+        "max_tokens": req.max_tokens,
+        "temperature": 0.0,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    if req.response_format is not None:
+        payload["response_format"] = req.response_format
+
+    async with sem:
+        t_start = time.perf_counter()
+        t_first: float | None = None
+        parts: list[str] = []
+        prompt_toks: int | None = None
+        comp_toks: int | None = None
+
+        try:
+            async with client.stream("POST", f"{base_url}/v1/chat/completions", json=payload, timeout=120.0) as resp:
+                if resp.status_code != 200:
+                    t_end = time.perf_counter()
+                    return RequestResult(
+                        req.request_id, req.session_id, req.turn_idx, False,
+                        resp.status_code, f"HTTP {resp.status_code}",
+                        None, None, (t_end - t_start) * 1000.0, 0, None, None, "", None, None,
+                    )
+
+                async for line in resp.aiter_lines():
+                    delta = parse_sse_delta(line)
+                    if delta is not None:
+                        if t_first is None:
+                            t_first = time.perf_counter()
+                        parts.append(delta)
+                    p_tok, c_tok = _extract_usage(line)
+                    if p_tok is not None:
+                        prompt_toks, comp_toks = p_tok, c_tok
+
+            t_end = time.perf_counter()
+            raw_text = "".join(parts)
+            ttft_ms, tpot_ms, total_ms = compute_timings(t_start, t_first, t_end, len(parts))
+            eval_pass, eval_reason = (grade_response(raw_text, req.expected) if req.expected else (None, None))
+            return RequestResult(
+                req.request_id, req.session_id, req.turn_idx, True, 200, None,
+                ttft_ms, tpot_ms, total_ms, len(parts), prompt_toks, comp_toks,
+                raw_text, eval_pass, eval_reason,
+            )
+        except Exception as exc:
+            t_end = time.perf_counter()
+            return RequestResult(
+                req.request_id, req.session_id, req.turn_idx, False, None,
+                f"{type(exc).__name__}: {exc}", None, None, (t_end - t_start) * 1000.0,
+                len(parts), prompt_toks, comp_toks, "".join(parts), None, None,
+            )
+
+
+async def run_benchmark(args: argparse.Namespace) -> None:
+    import httpx  # Lazy import so `--check` works without installing anything
+
+    base_url = args.url.rstrip("/")
+    reqs = (
+        build_eval_suite(max_tokens=args.max_tokens)
+        if args.mode == "eval"
+        else build_sessions(
+            num_sessions=args.sessions,
+            turns_per_session=args.turns,
+            sabotage_prefix=args.sabotage,
+            strict_json=args.strict_json,
+            max_tokens=args.max_tokens,
+        )
+    )
+
+    by_session: dict[int, list[AgentRequest]] = defaultdict(list)
+    for r in reqs:
+        by_session[r.session_id].append(r)
+
+    sem = asyncio.Semaphore(args.concurrency)
+    limits = httpx.Limits(max_connections=args.concurrency + 8, max_keepalive_connections=args.concurrency)
+    peak_kv_pct: float | None = None
+    sglang_hit_rate: float | None = None
+    stop_poll = asyncio.Event()
+
+    async with httpx.AsyncClient(limits=limits) as client:
+        before_metrics = await _fetch_metrics(client, base_url)
+
+        async def _poll_gauges() -> None:
+            nonlocal peak_kv_pct, sglang_hit_rate
+            while not stop_poll.is_set():
+                txt = await _fetch_metrics(client, base_url)
+                kv = _first_metric(txt, ["vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc", "sglang:token_usage", "sglang_token_usage"])
+                if kv is not None:
+                    peak_kv_pct = kv if peak_kv_pct is None else max(peak_kv_pct, kv)
+                sg_hit = _first_metric(txt, ["sglang:cache_hit_rate", "sglang_cache_hit_rate"])
+                if sg_hit is not None:
+                    sglang_hit_rate = sg_hit
+                await asyncio.sleep(0.5)
+
+        async def _run_session(session_reqs: list[AgentRequest]) -> list[RequestResult]:
+            out: list[RequestResult] = []
+            for r in sorted(session_reqs, key=lambda x: x.turn_idx):
+                out.append(await send_one(client, base_url, args.model, r, sem))
+            return out
+
+        poller = asyncio.create_task(_poll_gauges())
+        t0 = time.perf_counter()
+        nested = await asyncio.gather(*[_run_session(s) for s in by_session.values()])
+        wall_s = time.perf_counter() - t0
+        stop_poll.set()
+        await poller
+        after_metrics = await _fetch_metrics(client, base_url)
+
+    results = [item for group in nested for item in group]
+    hit_names = ["mock_prefix_cache_hits_total", "vllm:prefix_cache_hits_total", "vllm:prefix_cache_hits"]
+    qry_names = ["mock_prefix_cache_queries_total", "vllm:prefix_cache_queries_total", "vllm:prefix_cache_queries"]
+    h0, h1 = _first_metric(before_metrics, hit_names), _first_metric(after_metrics, hit_names)
+    q0, q1 = _first_metric(before_metrics, qry_names), _first_metric(after_metrics, qry_names)
+    hits_delta = (h1 - h0) if (h0 is not None and h1 is not None) else None
+    queries_delta = (q1 - q0) if (q0 is not None and q1 is not None) else None
+    cache_hit_rate = (
+        (hits_delta / queries_delta) if (hits_delta is not None and queries_delta and queries_delta > 0) else sglang_hit_rate
+    )
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    jsonl_path = out_dir / f"{args.run_id}.jsonl"
+    meta_path = out_dir / f"{args.run_id}_meta.json"
+
+    with jsonl_path.open("w", encoding="utf-8") as f:
+        for row in results:
+            f.write(json.dumps(asdict(row)) + "\n")
+
+    ok_rows = [r for r in results if r.ok]
+    ttfts = sorted(r.ttft_ms for r in ok_rows if r.ttft_ms is not None)
+    med_ttft = ttfts[len(ttfts) // 2] if ttfts else None
+    meta = {
+        "run_id": args.run_id,
+        "engine": args.engine,
+        "model": args.model,
+        "precision": args.precision,
+        "mode": args.mode,
+        "sessions": args.sessions,
+        "turns": args.turns,
+        "concurrency": args.concurrency,
+        "sabotage": args.sabotage,
+        "strict_json": args.strict_json,
+        "wall_time_s": round(wall_s, 3),
+        "total_requests": len(results),
+        "ok_requests": len(ok_rows),
+        "error_requests": len(results) - len(ok_rows),
+        "prefix_hits_delta": hits_delta,
+        "prefix_queries_delta": queries_delta,
+        "prefix_cache_hit_rate": round(cache_hit_rate, 4) if cache_hit_rate is not None else None,
+        "peak_kv_cache_pct": round(peak_kv_pct, 4) if peak_kv_pct is not None else None,
+    }
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    print(f"Saved {len(results)} results -> {jsonl_path}")
+    print(f"  OK: {len(ok_rows)}/{len(results)} | Wall: {wall_s:.2f}s | Median TTFT: {f'{med_ttft:.1f}ms' if med_ttft else 'N/A'}")
+    print(f"  Prefix cache hit rate: {f'{100*cache_hit_rate:.1f}%' if cache_hit_rate is not None else 'N/A'}")
+
+
+# --- CLI & OFFLINE CHECK (Boilerplate Plumbing — Skim Only) ---
+
+def _run_offline_check() -> None:
+    # 1. SSE parsing checks
+    assert parse_sse_delta("") is None
+    assert parse_sse_delta("data: [DONE]") is None
+    assert parse_sse_delta("data: {broken json") is None
+    assert parse_sse_delta('data: {"choices": [], "usage": {"prompt_tokens": 10}}') is None
+    assert parse_sse_delta('data: {"choices": [{"delta": {"content": "hello"}}]}') == "hello"
+
+    # 2. Timing math checks
+    ttft, tpot, total = compute_timings(10.0, 10.25, 10.385, 10)  # 250ms TTFT, 9 gaps of 15ms
+    assert abs(ttft - 250.0) < 1e-6 and abs(tpot - 15.0) < 1e-6 and abs(total - 385.0) < 1e-6
+    assert compute_timings(10.0, None, 10.5, 0) == (None, None, 500.0)
+    assert compute_timings(10.0, 10.1, 10.1, 1)[1] is None  # 1 chunk -> no ZeroDivisionError!
+
+    # 3. Prometheus scraping checks (plain + labeled lines + comments)
+    sample = (
+        "# HELP vllm:prefix_cache_hits_total Cache hits\n"
+        "mock_prefix_cache_hits_total 14\n"
+        'vllm:prefix_cache_hits_total{engine="0",model_name="Qwen"} 4200.5\n'
+    )
+    assert parse_prometheus_metric(sample, "mock_prefix_cache_hits_total") == 14.0
+    assert parse_prometheus_metric(sample, "vllm:prefix_cache_hits_total") == 4200.5
+    assert parse_prometheus_metric(sample, "does_not_exist") is None
+
+    print("ALL BENCH OFFLINE CHECKS PASSED!")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description="Tyranid async streaming benchmark client")
+    p.add_argument("--check", action="store_true", help="Run offline unit tests on TODO blanks")
+    p.add_argument("--url", default="http://127.0.0.1:8000", help="Server base URL")
+    p.add_argument("--run-id", default="local_test", help="Output filename prefix under results/")
+    p.add_argument("--engine", default="mock", help="Engine label (mock, vllm, sglang)")
+    p.add_argument("--model", default="Qwen/Qwen2.5-7B-Instruct", help="Model name sent in API payload")
+    p.add_argument("--precision", default="fp16", help="Precision label (fp16, fp8, int4)")
+    p.add_argument("--mode", choices=["load", "eval"], default="load")
+    p.add_argument("--sessions", type=int, default=8)
+    p.add_argument("--turns", type=int, default=3)
+    p.add_argument("--concurrency", type=int, default=8)
+    p.add_argument("--max-tokens", type=int, default=128)
+    p.add_argument("--sabotage", action="store_true", help="Break prefix caching with leading timestamp")
+    p.add_argument("--strict-json", action="store_true", help="Enforce TOOL_CALL_SCHEMA via response_format")
+    p.add_argument("--out-dir", default="results")
+    cli_args = p.parse_args()
+
+    if cli_args.check:
+        _run_offline_check()
+    else:
+        asyncio.run(run_benchmark(cli_args))
