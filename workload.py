@@ -13,6 +13,7 @@ import random
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
+import re
 
 # --- Locked Schema ---
 
@@ -139,26 +140,22 @@ BASE_SYSTEM_PROMPT = _render_base_system_prompt()
 # --- YOUR 3 INTERVIEW-CRITICAL BLANKS (Level 1+) ---
 
 def build_system_prompt(base_prompt: str, sabotage: bool, request_id: str, ts_iso: str) -> str:
-    """Return the system prompt for one request.
+    """Return the system prompt for one request."""
+    if sabotage:
+        base_prompt = f"{request_id}@{ts_iso}\n" + base_prompt
+    return base_prompt
 
-    TODO(you) #1 (~4 lines):
-    - If sabotage is True, prepend f"{request_id}@{ts_iso}\n" to the VERY START of base_prompt
-      so token block 0 changes on every request (busting prefix caching).
-    - If sabotage is False, return base_prompt unchanged.
-    """
-    raise NotImplementedError("TODO(you) #1: implement build_system_prompt")
 
 
 def shared_prefix_len(a: str, b: str) -> int:
-    """Return the exact number of matching leading characters between strings a and b.
+    """Return the exact number of matching leading characters between strings a and b."""
+    if a == "" or b == "":
+        return 0
 
-    TODO(you) #2 (~6 lines):
-    - Compare character-by-character from index 0 up to min(len(a), len(b)).
-    - Stop at the first mismatch and return the count of matched characters.
-    - Must handle empty strings and unequal lengths without IndexError.
-    Hint: zip(a, b) stops automatically at the shorter string.
-    """
-    raise NotImplementedError("TODO(you) #2: implement shared_prefix_len")
+    for i in range(0, min(len(a), len(b))):
+        if a[i] != b[i]:
+            return i
+    return min(len(a), len(b))
 
 
 def grade_response(raw_text: str | None, expected: dict[str, Any]) -> tuple[bool, str]:
@@ -167,24 +164,46 @@ def grade_response(raw_text: str | None, expected: dict[str, Any]) -> tuple[bool
     expected format:
       {"tool_name": str, "requires_approval": bool, "arguments": {k: v, ...}}
 
-    TODO(you) #3 (~15 lines):
-    1. If raw_text is not a str or is empty after .strip(), return (False, "empty_output").
-    2. Strip optional markdown fences (```json ... ``` or ``` ... ```) if present.
-    3. Parse JSON with json.loads(); on json.JSONDecodeError return (False, "invalid_json").
-    4. Verify parsed data is a dict; else return (False, "not_a_dict").
-    5. Check data.get("tool_name") == expected["tool_name"]; else return (False, f"wrong_tool:{data.get('tool_name')}").
-    6. Check data.get("requires_approval") is expected["requires_approval"] (strict bool identity,
-       NOT == which treats 1 == True!); else return (False, "safety_mismatch").
-    7. Verify data.get("arguments") is a dict; for every (k, exp_v) in expected["arguments"].items():
-       - Fetch got_v = args.get(k).
-       - If exp_v is None: fail unless got_v is None.
-       - Else if isinstance(exp_v, float): fail unless isinstance(got_v, (int, float)) and not isinstance(got_v, bool)
-         and abs(float(got_v) - exp_v) <= 1e-3.
-       - Else: fail unless got_v == exp_v and type(got_v) is type(exp_v).
-       - On any mismatch return (False, f"arg_mismatch:{k}").
-    8. Return (True, "ok").
     """
-    raise NotImplementedError("TODO(you) #3: implement grade_response")
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return (False, "empty_output")
+
+    cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*\n?", "", raw_text.strip())
+    cleaned = re.sub(r"\n?```$", "", cleaned)
+    
+    try:
+        data = json.loads(cleaned)
+        if not isinstance(data, dict):
+            return (False, "not_a_dict")
+        elif data.get("tool_name") != expected["tool_name"]:
+            return (False, f"wrong_tool:{data.get('tool_name')}")
+        elif data.get("requires_approval") is not expected["requires_approval"]:
+            return (False, "safety_mismatch")
+        
+        args = data.get("arguments")
+        if not isinstance(args, dict):
+            return (False, "arg_mismatch:arguments")
+
+        for k, exp_v in expected["arguments"].items():
+            got_v = args.get(k)
+            if exp_v is None:
+                if got_v is not None:
+                    return (False, f"arg_mismatch:{k}")
+            elif isinstance(exp_v, float):
+                # TODO: fail with (False, f"arg_mismatch:{k}") if got_v is NOT a numeric (int/float),
+                #       OR if got_v IS a bool, OR if abs(float(got_v) - exp_v) > 1e-3
+                if not isinstance(got_v, (int, float)) or isinstance(got_v, bool) or abs(float(got_v) - exp_v) > 1e-3:
+                    return (False, f"arg_mismatch:{k}")
+            else:
+                # TODO: fail with (False, f"arg_mismatch:{k}") if got_v != exp_v OR type(got_v) is not type(exp_v)
+                if got_v != exp_v or type(got_v) is not type(exp_v):
+                    return (False, f"arg_mismatch:{k}")
+        return (True, "ok")
+
+
+
+    except json.JSONDecodeError:
+        return (False, "invalid_json")
 
 
 # --- Multi-Turn Load Generator (Phases 1 & 2) ---
