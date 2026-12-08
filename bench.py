@@ -228,7 +228,8 @@ async def send_one(
 
             t_end = time.perf_counter()
             raw_text = "".join(parts)
-            ttft_ms, tpot_ms, total_ms = compute_timings(t_start, t_first, t_end, len(parts))
+            # TPOT divides by the server's exact token count when reported (chunks can carry >1 token)
+            ttft_ms, tpot_ms, total_ms = compute_timings(t_start, t_first, t_end, comp_toks or len(parts))
             eval_pass, eval_reason = (grade_response(raw_text, req.expected) if req.expected else (None, None))
             return RequestResult(
                 req.request_id, req.session_id, req.turn_idx, True, 200, None,
