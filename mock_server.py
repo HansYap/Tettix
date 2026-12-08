@@ -143,7 +143,16 @@ class MockLLMHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             except BrokenPipeError:
                 return
+
+        # Final usage chunk shaped like vLLM's (--enable-prompt-tokens-details). Token counts are
+        # rough chars/4 estimates; real servers count exact tokens with the model's tokenizer.
+        usage = {
+            "prompt_tokens": sum(len(str(m.get("content", ""))) for m in messages) // 4,
+            "completion_tokens": len(_SAMPLE_CHUNKS),
+            "prompt_tokens_details": {"cached_tokens": len(first_msg) // 4 if is_hit else 0},
+        }
         try:
+            self.wfile.write(f"data: {json.dumps({'choices': [], 'usage': usage})}\n\n".encode("utf-8"))
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
         except BrokenPipeError:

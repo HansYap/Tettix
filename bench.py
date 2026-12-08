@@ -35,6 +35,12 @@ class RequestResult:
     raw_text: str
     eval_pass: bool | None
     eval_reason: str | None
+    # Replay fields: per-request cache report + timeline in seconds since the run started
+    cached_tokens: int | None     # prompt tokens served from prefix cache (needs server flag, see _extract_usage)
+    submit_s: float | None        # session was ready to send (before waiting for a concurrency slot)
+    start_s: float | None         # request actually went out (slot acquired, TTFT clock starts)
+    first_token_s: float | None   # first streamed text arrived
+    end_s: float | None           # stream finished (or request failed)
 
 
 # --- YOUR 3 INTERVIEW-CRITICAL BLANKS (Own Line-by-Line) ---
@@ -125,20 +131,40 @@ def _first_metric(metrics_text: str, names: list[str]) -> float | None:
     return None
 
 
-def _extract_usage(line: str) -> tuple[int | None, int | None]:
+def _extract_usage(line: str) -> tuple[int | None, int | None, int | None]:
+    """Return (prompt_tokens, completion_tokens, cached_tokens) from the final usage chunk.
+
+    cached_tokens only appears if the server is started with
+    vLLM: --enable-prompt-tokens-details   |   SGLang: --enable-cache-report
+    """
     stripped = line.strip()
     if not stripped.startswith("data:"):
-        return (None, None)
+        return (None, None, None)
     payload = stripped[5:].strip()
     if not payload or payload == "[DONE]":
-        return (None, None)
+        return (None, None, None)
     try:
         usage = json.loads(payload).get("usage")
     except json.JSONDecodeError:
-        return (None, None)
+        return (None, None, None)
     if not isinstance(usage, dict):
-        return (None, None)
-    return (usage.get("prompt_tokens"), usage.get("completion_tokens"))
+        return (None, None, None)
+    details = usage.get("prompt_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    return (usage.get("prompt_tokens"), usage.get("completion_tokens"), cached)
+
+
+def _offsets(run_t0: float, **stamps: float | None) -> dict[str, float | None]:
+    """Turn perf_counter stamps into seconds since the run started, so a replay can place each request in time."""
+    return {k: (round(v - run_t0, 6) if v is not None else None) for k, v in stamps.items()}
+
+
+def _percentiles(values: list[float], ps: tuple[int, ...]) -> list[float | None]:
+    """Percentiles via numpy's default linear interpolation (same method as vLLM's own benchmark script)."""
+    if not values:
+        return [None] * len(ps)
+    import numpy as np  # lazy import keeps `--check` dependency-free
+    return [round(float(v), 2) for v in np.percentile(values, ps)]
 
 
 async def _fetch_metrics(client: Any, base_url: str) -> str:
@@ -155,6 +181,7 @@ async def send_one(
     model: str,
     req: AgentRequest,
     sem: asyncio.Semaphore,
+    run_t0: float,
 ) -> RequestResult:
     """Send one streaming chat request, time TTFT/TPOT, and isolate failures."""
     payload: dict[str, Any] = {
@@ -168,12 +195,14 @@ async def send_one(
     if req.response_format is not None:
         payload["response_format"] = req.response_format
 
+    t_submit = time.perf_counter()  # ready to send; may still wait below if all concurrency slots are busy
     async with sem:
         t_start = time.perf_counter()
         t_first: float | None = None
         parts: list[str] = []
         prompt_toks: int | None = None
         comp_toks: int | None = None
+        cached_toks: int | None = None
 
         try:
             async with client.stream("POST", f"{base_url}/v1/chat/completions", json=payload, timeout=120.0) as resp:
@@ -183,6 +212,8 @@ async def send_one(
                         req.request_id, req.session_id, req.turn_idx, False,
                         resp.status_code, f"HTTP {resp.status_code}",
                         None, None, (t_end - t_start) * 1000.0, 0, None, None, "", None, None,
+                        cached_tokens=None,
+                        **_offsets(run_t0, submit_s=t_submit, start_s=t_start, first_token_s=None, end_s=t_end),
                     )
 
                 async for line in resp.aiter_lines():
@@ -191,9 +222,9 @@ async def send_one(
                         if t_first is None:
                             t_first = time.perf_counter()
                         parts.append(delta)
-                    p_tok, c_tok = _extract_usage(line)
+                    p_tok, c_tok, cached = _extract_usage(line)
                     if p_tok is not None:
-                        prompt_toks, comp_toks = p_tok, c_tok
+                        prompt_toks, comp_toks, cached_toks = p_tok, c_tok, cached
 
             t_end = time.perf_counter()
             raw_text = "".join(parts)
@@ -203,6 +234,8 @@ async def send_one(
                 req.request_id, req.session_id, req.turn_idx, True, 200, None,
                 ttft_ms, tpot_ms, total_ms, len(parts), prompt_toks, comp_toks,
                 raw_text, eval_pass, eval_reason,
+                cached_tokens=cached_toks,
+                **_offsets(run_t0, submit_s=t_submit, start_s=t_start, first_token_s=t_first, end_s=t_end),
             )
         except Exception as exc:
             t_end = time.perf_counter()
@@ -210,6 +243,8 @@ async def send_one(
                 req.request_id, req.session_id, req.turn_idx, False, None,
                 f"{type(exc).__name__}: {exc}", None, None, (t_end - t_start) * 1000.0,
                 len(parts), prompt_toks, comp_toks, "".join(parts), None, None,
+                cached_tokens=cached_toks,
+                **_offsets(run_t0, submit_s=t_submit, start_s=t_start, first_token_s=t_first, end_s=t_end),
             )
 
 
@@ -237,6 +272,7 @@ async def run_benchmark(args: argparse.Namespace) -> None:
     limits = httpx.Limits(max_connections=args.concurrency + 8, max_keepalive_connections=args.concurrency)
     peak_kv_pct: float | None = None
     sglang_hit_rate: float | None = None
+    timeline: list[dict[str, Any]] = []  # every poll sample, not just the peak (replay needs the whole curve)
     stop_poll = asyncio.Event()
 
     async with httpx.AsyncClient(limits=limits) as client:
@@ -252,16 +288,23 @@ async def run_benchmark(args: argparse.Namespace) -> None:
                 sg_hit = _first_metric(txt, ["sglang:cache_hit_rate", "sglang_cache_hit_rate"])
                 if sg_hit is not None:
                     sglang_hit_rate = sg_hit
+                timeline.append({
+                    "t_s": round(time.perf_counter() - t0, 3),
+                    "kv_cache_pct": kv,
+                    # Server-side queue gauges (names to verify on first real vLLM/SGLang run)
+                    "running": _first_metric(txt, ["vllm:num_requests_running", "sglang:num_running_reqs"]),
+                    "waiting": _first_metric(txt, ["vllm:num_requests_waiting", "sglang:num_queue_reqs"]),
+                })
                 await asyncio.sleep(0.5)
 
         async def _run_session(session_reqs: list[AgentRequest]) -> list[RequestResult]:
             out: list[RequestResult] = []
             for r in sorted(session_reqs, key=lambda x: x.turn_idx):
-                out.append(await send_one(client, base_url, args.model, r, sem))
+                out.append(await send_one(client, base_url, args.model, r, sem, t0))
             return out
 
+        t0 = time.perf_counter()  # run clock starts BEFORE the poller so timeline and requests share one t=0
         poller = asyncio.create_task(_poll_gauges())
-        t0 = time.perf_counter()
         nested = await asyncio.gather(*[_run_session(s) for s in by_session.values()])
         wall_s = time.perf_counter() - t0
         stop_poll.set()
@@ -283,14 +326,20 @@ async def run_benchmark(args: argparse.Namespace) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     jsonl_path = out_dir / f"{args.run_id}.jsonl"
     meta_path = out_dir / f"{args.run_id}_meta.json"
+    timeline_path = out_dir / f"{args.run_id}_timeline.jsonl"
 
     with jsonl_path.open("w", encoding="utf-8") as f:
         for row in results:
             f.write(json.dumps(asdict(row)) + "\n")
+    with timeline_path.open("w", encoding="utf-8") as f:
+        for sample in timeline:
+            f.write(json.dumps(sample) + "\n")
 
     ok_rows = [r for r in results if r.ok]
-    ttfts = sorted(r.ttft_ms for r in ok_rows if r.ttft_ms is not None)
-    med_ttft = ttfts[len(ttfts) // 2] if ttfts else None
+    ttfts = [r.ttft_ms for r in ok_rows if r.ttft_ms is not None]
+    tpots = [r.tpot_ms for r in ok_rows if r.tpot_ms is not None]
+    ttft_p50, ttft_p95, ttft_p99 = _percentiles(ttfts, (50, 95, 99))
+    tpot_p50, tpot_p95 = _percentiles(tpots, (50, 95))
     meta = {
         "run_id": args.run_id,
         "engine": args.engine,
@@ -306,6 +355,12 @@ async def run_benchmark(args: argparse.Namespace) -> None:
         "total_requests": len(results),
         "ok_requests": len(ok_rows),
         "error_requests": len(results) - len(ok_rows),
+        "ttft_p50_ms": ttft_p50,
+        "ttft_p95_ms": ttft_p95,
+        "ttft_p99_ms": ttft_p99,
+        "tpot_p50_ms": tpot_p50,
+        "tpot_p95_ms": tpot_p95,
+        "timeline_samples": len(timeline),
         "prefix_hits_delta": hits_delta,
         "prefix_queries_delta": queries_delta,
         "prefix_cache_hit_rate": round(cache_hit_rate, 4) if cache_hit_rate is not None else None,
@@ -313,8 +368,9 @@ async def run_benchmark(args: argparse.Namespace) -> None:
     }
     meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
-    print(f"Saved {len(results)} results -> {jsonl_path}")
-    print(f"  OK: {len(ok_rows)}/{len(results)} | Wall: {wall_s:.2f}s | Median TTFT: {f'{med_ttft:.1f}ms' if med_ttft else 'N/A'}")
+    ttft_str = " / ".join("N/A" if v is None else f"{v:.1f}" for v in (ttft_p50, ttft_p95, ttft_p99))
+    print(f"Saved {len(results)} results -> {jsonl_path} (+ _meta.json, _timeline.jsonl)")
+    print(f"  OK: {len(ok_rows)}/{len(results)} | Wall: {wall_s:.2f}s | TTFT p50/p95/p99: {ttft_str} ms")
     print(f"  Prefix cache hit rate: {f'{100*cache_hit_rate:.1f}%' if cache_hit_rate is not None else 'N/A'}")
 
 
@@ -343,6 +399,13 @@ def _run_offline_check() -> None:
     assert parse_prometheus_metric(sample, "mock_prefix_cache_hits_total") == 14.0
     assert parse_prometheus_metric(sample, "vllm:prefix_cache_hits_total") == 4200.5
     assert parse_prometheus_metric(sample, "does_not_exist") is None
+
+    # 4. Usage parsing incl. per-request cached tokens, and run-relative timestamps
+    full = 'data: {"choices": [], "usage": {"prompt_tokens": 3000, "completion_tokens": 40, "prompt_tokens_details": {"cached_tokens": 2900}}}'
+    assert _extract_usage(full) == (3000, 40, 2900)
+    assert _extract_usage('data: {"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 1}}') == (5, 1, None)
+    assert _extract_usage("data: [DONE]") == (None, None, None)
+    assert _offsets(100.0, start_s=100.25, end_s=None) == {"start_s": 0.25, "end_s": None}
 
     print("ALL BENCH OFFLINE CHECKS PASSED!")
 
