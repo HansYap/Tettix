@@ -7,3 +7,4 @@ results/*.png
 .env
 *.local
 AGENTS.md
+.DS_Store
