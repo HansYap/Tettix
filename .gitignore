@@ -4,6 +4,8 @@ __pycache__/
 .pytest_cache/
 results/*.jsonl
 results/*.png
+proxy/tyranid-proxy
+proxy/proxy
 .env
 *.local
 AGENTS.md
