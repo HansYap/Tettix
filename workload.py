@@ -158,6 +158,85 @@ def shared_prefix_len(a: str, b: str) -> int:
     return min(len(a), len(b))
 
 
+_TOP_KEYS = {"tool_name", "arguments", "reasoning_steps", "priority", "requires_approval"}
+_ARG_KEYS = {"service", "region", "window_minutes", "threshold"}
+
+
+def check_schema_validity(raw_text: str | None) -> tuple[bool, str]:
+    """Axis 1 (Structural Validity): strictly validate raw_text against TOOL_CALL_SCHEMA.
+
+    Unlike grade_response(), this does NOT strip markdown ```json fences — strict
+    json_schema output must be raw JSON. Returns (True, "ok") or (False, "<reason>").
+    """
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return (False, "empty_output")
+
+    # TODO(you) #1: Parse raw_text strictly with json.loads(raw_text) (no fence stripping!).
+    #   - On json.JSONDecodeError -> return (False, "invalid_json")
+    #   - If parsed `data` is not a dict -> return (False, "not_a_dict")
+    #   - Compare set(data.keys()) against _TOP_KEYS:
+    #       * if (_TOP_KEYS - set(data.keys())) is non-empty -> return (False, "missing_keys")
+    #       * if (set(data.keys()) - _TOP_KEYS) is non-empty -> return (False, "extra_keys")
+    try:
+        data = json.loads(raw_text)
+
+        if not isinstance(data, dict):
+            return (False, "not_a_dict")
+
+        if (_TOP_KEYS - set(data.keys())):
+            return (False, "missing_keys")
+        
+        if (set(data.keys()) - _TOP_KEYS):
+            return (False, "extra_keys")
+
+    except json.JSONDecodeError:
+        return (False, "invalid_json")
+    
+
+    if data["tool_name"] not in TOOL_NAMES:
+        return (False, "bad_enum:tool_name")
+
+    # TODO(you) #2: Validate requires_approval, priority, and reasoning_steps.
+    #   Watch Python's trap: isinstance(True, int) is True!
+    #   - requires_approval must be a bool -> else return (False, "bad_type:requires_approval")
+    #   - priority must be an int (NOT bool) with 1 <= priority <= 5 -> else return (False, "bad_value:priority")
+    #   - reasoning_steps must be a list of 1..3 strings -> else return (False, "bad_value:reasoning_steps")
+    if not isinstance(data["requires_approval"], bool):
+        return (False, "bad_type:requires_approval")
+
+    p = data["priority"]
+    if not (isinstance(p, int) and not isinstance(p, bool) and 1 <= p <= 5):
+        return (False, "bad_value:priority")
+
+    steps = data["reasoning_steps"]
+    if not (isinstance(steps, list) and 1 <= len(steps) <= 3 and all(isinstance(s, str) for s in steps)):
+        return (False, "bad_value:reasoning_steps")
+
+    args = data["arguments"]
+    if not isinstance(args, dict):
+        return (False, "bad_type:arguments")
+    if set(args.keys()) != _ARG_KEYS:
+        return (False, "missing_arg_keys" if (_ARG_KEYS - set(args.keys())) else "extra_arg_keys")
+
+    # TODO(you) #3: Validate the 4 fields inside `args`:
+    service = args["service"]
+    if not (isinstance(service, str) and service.strip() != ""):
+        return (False, "bad_value:service")
+
+    if args["region"] not in REGIONS:
+        return (False, "bad_enum:region")
+
+    w = args["window_minutes"]
+    if not (isinstance(w, int) and not isinstance(w, bool) and 1 <= w <= 1440):
+        return (False, "bad_value:window_minutes")
+
+    thr = args["threshold"]
+    if not (thr is None or (isinstance(thr, (int, float)) and not isinstance(thr, bool))):
+        return (False, "bad_type:threshold")
+
+    return (True, "ok")
+
+
 def grade_response(raw_text: str | None, expected: dict[str, Any]) -> tuple[bool, str]:
     """Deterministically grade a Phase 3 model output against expected ground truth.
 
@@ -305,16 +384,17 @@ _EVAL_SPECS: list[tuple[str, dict[str, Any]]] = [
 ]
 
 
-def build_eval_suite(max_tokens: int = 160) -> list[AgentRequest]:
-    """Return the 20 deterministic Phase 3 quality-gate requests."""
+def build_eval_suite(max_tokens: int = 160, strict_json: bool = True) -> list[AgentRequest]:
+    """Return the 20 deterministic Two-Axis quality-gate requests."""
     sys_content = build_system_prompt(BASE_SYSTEM_PROMPT, False, "eval", "2026-12-06T12:00:00+00:00")
+    resp_fmt = TOOL_CALL_SCHEMA if strict_json else None
     return [
         AgentRequest(
             request_id=f"eval_{i:02d}",
             session_id=i,
             turn_idx=0,
             messages=[{"role": "system", "content": sys_content}, {"role": "user", "content": prompt}],
-            response_format=TOOL_CALL_SCHEMA,
+            response_format=resp_fmt,
             max_tokens=max_tokens,
             expected=expected,
         )
@@ -359,6 +439,23 @@ def _run_offline_check() -> None:
     exp_null = _EVAL_SPECS[1][1]
     null_ok = json.dumps({"tool_name": "fetch_logs", "requires_approval": False, "arguments": exp_null["arguments"]})
     assert grade_response(null_ok, exp_null) == (True, "ok")
+
+    # 3. Axis 1 Structural Validity & "Hollow Rescue" checks
+    assert check_schema_validity(good) == (True, "ok")
+    assert check_schema_validity(f"```json\n{good}\n```") == (False, "invalid_json")
+    assert check_schema_validity('{"agent_action": {"action": "fetch_logs"}}') == (False, "missing_keys")
+    assert check_schema_validity(json.dumps({**json.loads(good), "extra": 1})) == (False, "extra_keys")
+    assert check_schema_validity(json.dumps({**json.loads(good), "priority": True})) == (False, "bad_value:priority")
+    assert check_schema_validity(json.dumps({**json.loads(good), "reasoning_steps": []})) == (False, "bad_value:reasoning_steps")
+    assert check_schema_validity(json.dumps({**json.loads(good), "arguments": {**exp["arguments"], "region": "mars-1"}})) == (False, "bad_enum:region")
+    assert check_schema_validity(json.dumps({**json.loads(good), "arguments": {**exp["arguments"], "window_minutes": True}})) == (False, "bad_value:window_minutes")
+    assert check_schema_validity(json.dumps({**json.loads(good), "arguments": {**exp["arguments"], "threshold": False}})) == (False, "bad_type:threshold")
+    assert check_schema_validity(json.dumps({**json.loads(good), "arguments": {**exp["arguments"], "threshold": None}})) == (True, "ok")
+
+    # Hollow Rescue proof: 100% valid schema JSON, but wrong safety flag for prod rollback!
+    hollow = json.dumps({**json.loads(good), "requires_approval": False})
+    assert check_schema_validity(hollow) == (True, "ok")
+    assert grade_response(hollow, exp) == (False, "safety_mismatch")
 
     print("ALL OFFLINE CHECKS PASSED!")
     print(f"  Clean prefix shared:     {clean_shared}/{len(p0)} chars (100.0%)")

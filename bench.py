@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from workload import AgentRequest, build_eval_suite, build_sessions, grade_response
+from workload import AgentRequest, build_eval_suite, build_sessions, check_schema_validity, grade_response
 
 
 @dataclass
@@ -41,6 +41,9 @@ class RequestResult:
     start_s: float | None         # request actually went out (slot acquired, TTFT clock starts)
     first_token_s: float | None   # first streamed text arrived
     end_s: float | None           # stream finished (or request failed)
+    # Two-Axis "Hollow Rescue" gate (Axis 1 = structural_valid, Axis 2 = eval_pass)
+    structural_valid: bool | None = None
+    structural_reason: str | None = None
 
 
 # --- YOUR 3 INTERVIEW-CRITICAL BLANKS (Own Line-by-Line) ---
@@ -61,7 +64,7 @@ def parse_sse_delta(line: str) -> str | None:
     try:
         data = json.loads(suffix)
         choices = data.get("choices")
-        if choices == []:
+        if not choices:
             return None
 
         content = choices[0].get("delta", {}).get("content")
@@ -230,6 +233,7 @@ async def send_one(
             raw_text = "".join(parts)
             # TPOT divides by the server's exact token count when reported (chunks can carry >1 token)
             ttft_ms, tpot_ms, total_ms = compute_timings(t_start, t_first, t_end, comp_toks or len(parts))
+            struct_ok, struct_reason = check_schema_validity(raw_text)
             eval_pass, eval_reason = (grade_response(raw_text, req.expected) if req.expected else (None, None))
             return RequestResult(
                 req.request_id, req.session_id, req.turn_idx, True, 200, None,
@@ -237,6 +241,8 @@ async def send_one(
                 raw_text, eval_pass, eval_reason,
                 cached_tokens=cached_toks,
                 **_offsets(run_t0, submit_s=t_submit, start_s=t_start, first_token_s=t_first, end_s=t_end),
+                structural_valid=struct_ok,
+                structural_reason=struct_reason,
             )
         except Exception as exc:
             t_end = time.perf_counter()
@@ -254,7 +260,7 @@ async def run_benchmark(args: argparse.Namespace) -> None:
 
     base_url = args.url.rstrip("/")
     reqs = (
-        build_eval_suite(max_tokens=args.max_tokens)
+        build_eval_suite(max_tokens=args.max_tokens, strict_json=args.strict_json)
         if args.mode == "eval"
         else build_sessions(
             num_sessions=args.sessions,
@@ -341,6 +347,14 @@ async def run_benchmark(args: argparse.Namespace) -> None:
     tpots = [r.tpot_ms for r in ok_rows if r.tpot_ms is not None]
     ttft_p50, ttft_p95, ttft_p99 = _percentiles(ttfts, (50, 95, 99))
     tpot_p50, tpot_p95 = _percentiles(tpots, (50, 95))
+    struct_rows = [r for r in ok_rows if r.structural_valid is not None]
+    graded_rows = [r for r in ok_rows if r.eval_pass is not None]
+    struct_rate = round(sum(1 for r in struct_rows if r.structural_valid) / len(struct_rows), 4) if struct_rows else None
+    sem_rate = round(sum(1 for r in graded_rows if r.eval_pass) / len(graded_rows), 4) if graded_rows else None
+    hollow_rate = (
+        round(sum(1 for r in graded_rows if r.structural_valid and not r.eval_pass) / len(graded_rows), 4)
+        if graded_rows else None
+    )
     meta = {
         "run_id": args.run_id,
         "engine": args.engine,
@@ -352,6 +366,7 @@ async def run_benchmark(args: argparse.Namespace) -> None:
         "concurrency": args.concurrency,
         "sabotage": args.sabotage,
         "strict_json": args.strict_json,
+        "grammar_backend": args.grammar_backend,
         "wall_time_s": round(wall_s, 3),
         "total_requests": len(results),
         "ok_requests": len(ok_rows),
@@ -366,6 +381,9 @@ async def run_benchmark(args: argparse.Namespace) -> None:
         "prefix_queries_delta": queries_delta,
         "prefix_cache_hit_rate": round(cache_hit_rate, 4) if cache_hit_rate is not None else None,
         "peak_kv_cache_pct": round(peak_kv_pct, 4) if peak_kv_pct is not None else None,
+        "structural_valid_rate": struct_rate,
+        "semantic_pass_rate": sem_rate,
+        "hollow_rescue_rate": hollow_rate,
     }
     meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
@@ -373,6 +391,10 @@ async def run_benchmark(args: argparse.Namespace) -> None:
     print(f"Saved {len(results)} results -> {jsonl_path} (+ _meta.json, _timeline.jsonl)")
     print(f"  OK: {len(ok_rows)}/{len(results)} | Wall: {wall_s:.2f}s | TTFT p50/p95/p99: {ttft_str} ms")
     print(f"  Prefix cache hit rate: {f'{100*cache_hit_rate:.1f}%' if cache_hit_rate is not None else 'N/A'}")
+    if struct_rate is not None:
+        sem_s = f"{100*sem_rate:.1f}%" if sem_rate is not None else "N/A"
+        hol_s = f"{100*hollow_rate:.1f}%" if hollow_rate is not None else "N/A"
+        print(f"  Two-Axis Gate: structural={100*struct_rate:.1f}% | semantic={sem_s} | hollow_rescue={hol_s}")
 
 
 # --- CLI & OFFLINE CHECK (Boilerplate Plumbing — Skim Only) ---
@@ -383,6 +405,7 @@ def _run_offline_check() -> None:
     assert parse_sse_delta("data: [DONE]") is None
     assert parse_sse_delta("data: {broken json") is None
     assert parse_sse_delta('data: {"choices": [], "usage": {"prompt_tokens": 10}}') is None
+    assert parse_sse_delta('data: {"choices": null}') is None
     assert parse_sse_delta('data: {"choices": [{"delta": {"content": "hello"}}]}') == "hello"
 
     # 2. Timing math checks
@@ -426,6 +449,7 @@ if __name__ == "__main__":
     p.add_argument("--max-tokens", type=int, default=128)
     p.add_argument("--sabotage", action="store_true", help="Break prefix caching with leading timestamp")
     p.add_argument("--strict-json", action="store_true", help="Enforce TOOL_CALL_SCHEMA via response_format")
+    p.add_argument("--grammar-backend", default="none", help="Grammar backend label (none, xgrammar, outlines, llguidance)")
     p.add_argument("--out-dir", default="results")
     cli_args = p.parse_args()
 

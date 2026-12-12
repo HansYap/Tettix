@@ -1,0 +1,5 @@
+group_id,mode,n_runs,engine,precision,grammar_backend,sabotage,wall_time_s,out_tok_s,ttft_p50_ms,ttft_p99_ms,tpot_p50_ms,tok_hit_pct,peak_kv_pct,usd_per_1m_tok,struct_pct,sem_pct,hollow_pct,error_requests
+sglang_p1_clean,load,2,sglang,fp16,none,no,68.15,227.85,196.32,3405.39,62.66,95.6,12.0,0.0105,57.3,,,0
+sglang_p1_sab,load,2,sglang,fp16,none,yes,274.5,58.55,1588.73,14753.64,252.03,0.2,62.0,0.0425,64.35,,,0
+vllm_p1_clean,load,2,vllm,fp16,none,no,130.4,126.5,545.61,5125.39,115.29,95.4,12.2,0.02,61.5,,,0
+vllm_p1_sab,load,2,vllm,fp16,none,yes,668.3,26.4,4888.06,43019.44,555.61,0.0,61.85,0.1032,60.4,,,0
