@@ -1,0 +1,13 @@
+{
+  "requests_total": 20,
+  "rewritten_total": 20,
+  "tools_sorted_total": 0,
+  "canonicalize_enabled": true,
+  "priority_enabled": true,
+  "in_flight": 0,
+  "queued": 0,
+  "rejected_429_total": 0,
+  "admitted_total": 20,
+  "active_sessions": 20,
+  "avg_queue_wait_ms": 0
+}
