@@ -384,22 +384,31 @@ _EVAL_SPECS: list[tuple[str, dict[str, Any]]] = [
 ]
 
 
-def build_eval_suite(max_tokens: int = 160, strict_json: bool = True) -> list[AgentRequest]:
+def build_eval_suite(
+    max_tokens: int = 160,
+    strict_json: bool = True,
+    sabotage_prefix: bool = False,
+) -> list[AgentRequest]:
     """Return the 20 deterministic Two-Axis quality-gate requests."""
-    sys_content = build_system_prompt(BASE_SYSTEM_PROMPT, False, "eval", "2026-12-06T12:00:00+00:00")
+    base_time = datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)
     resp_fmt = TOOL_CALL_SCHEMA if strict_json else None
-    return [
-        AgentRequest(
-            request_id=f"eval_{i:02d}",
-            session_id=i,
-            turn_idx=0,
-            messages=[{"role": "system", "content": sys_content}, {"role": "user", "content": prompt}],
-            response_format=resp_fmt,
-            max_tokens=max_tokens,
-            expected=expected,
+    requests: list[AgentRequest] = []
+    for i, (prompt, expected) in enumerate(_EVAL_SPECS):
+        req_id = f"eval_{i:02d}"
+        ts_iso = (base_time + timedelta(seconds=i)).isoformat()
+        sys_content = build_system_prompt(BASE_SYSTEM_PROMPT, sabotage_prefix, req_id, ts_iso)
+        requests.append(
+            AgentRequest(
+                request_id=req_id,
+                session_id=i,
+                turn_idx=0,
+                messages=[{"role": "system", "content": sys_content}, {"role": "user", "content": prompt}],
+                response_format=resp_fmt,
+                max_tokens=max_tokens,
+                expected=expected,
+            )
         )
-        for i, (prompt, expected) in enumerate(_EVAL_SPECS)
-    ]
+    return requests
 
 
 # --- Offline Self-Test & Summary CLI ---
@@ -456,6 +465,13 @@ def _run_offline_check() -> None:
     hollow = json.dumps({**json.loads(good), "requires_approval": False})
     assert check_schema_validity(hollow) == (True, "ok")
     assert grade_response(hollow, exp) == (False, "safety_mismatch")
+
+    # 4. Sabotaged eval suite check (for Stage 1b proxy accuracy test)
+    eval_clean = build_eval_suite(sabotage_prefix=False)
+    eval_sab = build_eval_suite(sabotage_prefix=True)
+    assert shared_prefix_len(eval_clean[0].messages[0]["content"], eval_clean[1].messages[0]["content"]) == len(BASE_SYSTEM_PROMPT)
+    assert eval_sab[0].messages[0]["content"].startswith("eval_00@2026-12-06T12:00:00+00:00\n")
+    assert eval_sab[1].messages[0]["content"].startswith("eval_01@2026-12-06T12:00:01+00:00\n")
 
     print("ALL OFFLINE CHECKS PASSED!")
     print(f"  Clean prefix shared:     {clean_shared}/{len(p0)} chars (100.0%)")

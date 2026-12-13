@@ -170,6 +170,45 @@ def _percentiles(values: list[float], ps: tuple[int, ...]) -> list[float | None]
     return [round(float(v), 2) for v in np.percentile(values, ps)]
 
 
+def compute_session_jct_stats(
+    results: list[RequestResult],
+) -> tuple[float | None, float | None, float | None]:
+    """Return (mean_s, p50_s, p95_s) end-to-end session Job Completion Time across complete sessions.
+
+    JCT for one session = max(end_s) - min(submit_s) across all its turns.
+    Sessions with any failed turn or missing timestamps are excluded so early errors don't look fast.
+    """
+    by_sess: dict[int, list[RequestResult]] = defaultdict(list)
+    for r in results:
+        by_sess[r.session_id].append(r)
+
+    jcts: list[float] = []
+    for group in by_sess.values():
+        if not group or not all(r.ok and r.submit_s is not None and r.end_s is not None for r in group):
+            continue
+        start = min(r.submit_s for r in group if r.submit_s is not None)
+        end = max(r.end_s for r in group if r.end_s is not None)
+        jcts.append(max(0.0, end - start))
+
+    if not jcts:
+        return (None, None, None)
+
+    jcts.sort()
+    n = len(jcts)
+
+    def _lin_pct(p: float) -> float:
+        idx = (p / 100.0) * (n - 1)
+        lo = int(idx)
+        hi = min(lo + 1, n - 1)
+        return jcts[lo] + (idx - lo) * (jcts[hi] - jcts[lo])
+
+    return (
+        round(sum(jcts) / n, 3),
+        round(_lin_pct(50.0), 3),
+        round(_lin_pct(95.0), 3),
+    )
+
+
 async def _fetch_metrics(client: Any, base_url: str) -> str:
     try:
         resp = await client.get(f"{base_url}/metrics", timeout=5.0)
@@ -208,7 +247,7 @@ async def send_one(
         cached_toks: int | None = None
 
         try:
-            async with client.stream("POST", f"{base_url}/v1/chat/completions", json=payload, timeout=120.0) as resp:
+            async with client.stream("POST", f"{base_url}/v1/chat/completions", json=payload, timeout=180.0) as resp:
                 if resp.status_code != 200:
                     t_end = time.perf_counter()
                     return RequestResult(
@@ -260,7 +299,7 @@ async def run_benchmark(args: argparse.Namespace) -> None:
 
     base_url = args.url.rstrip("/")
     reqs = (
-        build_eval_suite(max_tokens=args.max_tokens, strict_json=args.strict_json)
+        build_eval_suite(max_tokens=args.max_tokens, strict_json=args.strict_json, sabotage_prefix=args.sabotage)
         if args.mode == "eval"
         else build_sessions(
             num_sessions=args.sessions,
@@ -347,6 +386,7 @@ async def run_benchmark(args: argparse.Namespace) -> None:
     tpots = [r.tpot_ms for r in ok_rows if r.tpot_ms is not None]
     ttft_p50, ttft_p95, ttft_p99 = _percentiles(ttfts, (50, 95, 99))
     tpot_p50, tpot_p95 = _percentiles(tpots, (50, 95))
+    jct_mean_s, jct_p50_s, jct_p95_s = compute_session_jct_stats(results)
     struct_rows = [r for r in ok_rows if r.structural_valid is not None]
     graded_rows = [r for r in ok_rows if r.eval_pass is not None]
     struct_rate = round(sum(1 for r in struct_rows if r.structural_valid) / len(struct_rows), 4) if struct_rows else None
@@ -376,6 +416,9 @@ async def run_benchmark(args: argparse.Namespace) -> None:
         "ttft_p99_ms": ttft_p99,
         "tpot_p50_ms": tpot_p50,
         "tpot_p95_ms": tpot_p95,
+        "session_jct_mean_s": jct_mean_s,
+        "session_jct_p50_s": jct_p50_s,
+        "session_jct_p95_s": jct_p95_s,
         "timeline_samples": len(timeline),
         "prefix_hits_delta": hits_delta,
         "prefix_queries_delta": queries_delta,
@@ -388,8 +431,10 @@ async def run_benchmark(args: argparse.Namespace) -> None:
     meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
     ttft_str = " / ".join("N/A" if v is None else f"{v:.1f}" for v in (ttft_p50, ttft_p95, ttft_p99))
+    jct_str = " / ".join("N/A" if v is None else f"{v:.2f}s" for v in (jct_mean_s, jct_p50_s, jct_p95_s))
     print(f"Saved {len(results)} results -> {jsonl_path} (+ _meta.json, _timeline.jsonl)")
     print(f"  OK: {len(ok_rows)}/{len(results)} | Wall: {wall_s:.2f}s | TTFT p50/p95/p99: {ttft_str} ms")
+    print(f"  Session JCT mean/p50/p95: {jct_str}")
     print(f"  Prefix cache hit rate: {f'{100*cache_hit_rate:.1f}%' if cache_hit_rate is not None else 'N/A'}")
     if struct_rate is not None:
         sem_s = f"{100*sem_rate:.1f}%" if sem_rate is not None else "N/A"
@@ -430,6 +475,18 @@ def _run_offline_check() -> None:
     assert _extract_usage('data: {"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 1}}') == (5, 1, None)
     assert _extract_usage("data: [DONE]") == (None, None, None)
     assert _offsets(100.0, start_s=100.25, end_s=None) == {"start_s": 0.25, "end_s": None}
+
+    # 5. Session JCT aggregation checks (excludes failed sessions)
+    def _mk(sid: int, turn: int, ok: bool, sub: float, end: float) -> RequestResult:
+        return RequestResult(f"s{sid}_t{turn}", sid, turn, ok, 200 if ok else 500, None, None, None, 0.0, 0, None, None, "", None, None, None, sub, sub, None, end)
+
+    jct_rows = [
+        _mk(0, 0, True, 0.0, 2.0), _mk(0, 1, True, 2.0, 5.0),   # session 0 JCT = 5.0s
+        _mk(1, 0, True, 1.0, 4.0), _mk(1, 1, True, 4.0, 11.0),  # session 1 JCT = 10.0s
+        _mk(2, 0, True, 0.0, 1.0), _mk(2, 1, False, 1.0, 1.1),  # failed turn -> excluded!
+    ]
+    j_mean, j_p50, j_p95 = compute_session_jct_stats(jct_rows)
+    assert j_mean == 7.5 and j_p50 == 7.5 and j_p95 == 9.75, f"Unexpected JCT stats: {(j_mean, j_p50, j_p95)}"
 
     print("ALL BENCH OFFLINE CHECKS PASSED!")
 

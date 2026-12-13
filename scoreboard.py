@@ -30,6 +30,8 @@ COLUMNS = [
     ("grammar_backend", "Grammar"),
     ("sabotage", "Sab"),
     ("wall_time_s", "Wall(s)"),
+    ("jct_mean_s", "JCT mean"),
+    ("jct_p95_s", "JCT p95"),
     ("out_tok_s", "Out tok/s"),
     ("ttft_p50_ms", "TTFT p50"),
     ("ttft_p99_ms", "TTFT p99"),
@@ -45,6 +47,8 @@ COLUMNS = [
 
 NUMERIC_MEAN_FIELDS = [
     "wall_time_s",
+    "jct_mean_s",
+    "jct_p95_s",
     "out_tok_s",
     "ttft_p50_ms",
     "ttft_p99_ms",
@@ -138,6 +142,34 @@ def _base_run_id(run_id: str) -> str:
     return re.sub(r"_\d+$", "", run_id)
 
 
+def compute_session_jct_from_rows(rows: list[dict[str, Any]]) -> tuple[float | None, float | None]:
+    """Backfill (jct_mean_s, jct_p95_s) from raw .jsonl rows so legacy runs also get JCT metrics."""
+    by_sess: dict[Any, list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        sid = r.get("session_id")
+        if sid is not None:
+            by_sess[sid].append(r)
+
+    jcts: list[float] = []
+    for group in by_sess.values():
+        if not group or not all(r.get("ok") and r.get("submit_s") is not None and r.get("end_s") is not None for r in group):
+            continue
+        start = min(float(r["submit_s"]) for r in group)
+        end = max(float(r["end_s"]) for r in group)
+        jcts.append(max(0.0, end - start))
+
+    if not jcts:
+        return (None, None)
+
+    jcts.sort()
+    n = len(jcts)
+    idx = 0.95 * (n - 1)
+    lo = int(idx)
+    hi = min(lo + 1, n - 1)
+    p95 = jcts[lo] + (idx - lo) * (jcts[hi] - jcts[lo])
+    return (round(sum(jcts) / n, 2), round(p95, 2))
+
+
 def load_run_record(meta_path: Path, gpu_usd_per_hr: float) -> dict[str, Any]:
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     jsonl_path = Path(str(meta_path).replace("_meta.json", ".jsonl"))
@@ -149,6 +181,14 @@ def load_run_record(meta_path: Path, gpu_usd_per_hr: float) -> dict[str, Any]:
     out_tok_s = round(agg["completion_tokens"] / wall_s, 1) if wall_s > 0 and agg["completion_tokens"] > 0 else None
     peak_kv_raw = meta.get("peak_kv_cache_pct")
     peak_kv_pct = round(float(peak_kv_raw) * 100.0, 1) if peak_kv_raw is not None else None
+    jct_mean = meta.get("session_jct_mean_s")
+    jct_p95 = meta.get("session_jct_p95_s")
+    if jct_mean is None or jct_p95 is None:
+        bf_mean, bf_p95 = compute_session_jct_from_rows(rows)
+        if jct_mean is None:
+            jct_mean = bf_mean
+        if jct_p95 is None:
+            jct_p95 = bf_p95
 
     return {
         "run_id": meta["run_id"],
@@ -159,6 +199,8 @@ def load_run_record(meta_path: Path, gpu_usd_per_hr: float) -> dict[str, Any]:
         "grammar_backend": meta.get("grammar_backend") or ("strict" if meta.get("strict_json") else "none"),
         "sabotage": "yes" if meta.get("sabotage") else "no",
         "wall_time_s": round(wall_s, 1),
+        "jct_mean_s": round(float(jct_mean), 2) if jct_mean is not None else None,
+        "jct_p95_s": round(float(jct_p95), 2) if jct_p95 is not None else None,
         "out_tok_s": out_tok_s,
         "ttft_p50_ms": meta.get("ttft_p50_ms"),
         "ttft_p99_ms": meta.get("ttft_p99_ms"),
@@ -325,6 +367,15 @@ def _run_offline_check() -> None:
     assert average_numeric([100.0, None, 200.0]) == 150.0  # None must NOT act as 0!
     assert average_numeric([None, None]) is None
     assert average_numeric([]) is None
+
+    # 4. Legacy JCT backfill check
+    jct_sample = [
+        {"session_id": 0, "ok": True, "submit_s": 0.0, "end_s": 4.0},
+        {"session_id": 0, "ok": True, "submit_s": 4.0, "end_s": 10.0},
+        {"session_id": 1, "ok": True, "submit_s": 0.0, "end_s": 20.0},
+        {"session_id": 2, "ok": False, "submit_s": 0.0, "end_s": 0.5},
+    ]
+    assert compute_session_jct_from_rows(jct_sample) == (15.0, 19.5)
 
     print("ALL SCOREBOARD OFFLINE CHECKS PASSED!")
 
