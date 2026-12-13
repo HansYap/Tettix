@@ -1,0 +1,25 @@
+{
+  "stage": "2a",
+  "engine": "vllm",
+  "engine_version": "0.35.0",
+  "xgrammar": "0.2.9",
+  "llguidance": "1.7.6",
+  "torch": "2.14.0",
+  "gpu": "Tesla T4, 15360 MiB, 580.82.07",
+  "python": "3.13.18",
+  "model": "Qwen/Qwen2.5-3B-Instruct",
+  "awq_model": "Qwen/Qwen2.5-3B-Instruct-AWQ",
+  "dtype": "float16",
+  "precision": "fp16",
+  "max_len": 8192,
+  "vram_budget_gb": 9.4,
+  "kv_tokens_cap": 87552,
+  "awq_kv_tokens_cap": 182096,
+  "grammar_backends": [
+    "xgrammar",
+    "llguidance"
+  ],
+  "server_cmd_example": "vllm serve Qwen/Qwen2.5-3B-Instruct-AWQ --port 8000 --max-model-len 8192 --dtype float16 --enable-prefix-caching --enable-prompt-tokens-details --structured-outputs-config.backend xgrammar --block-size 16 --num-gpu-blocks-override 11381",
+  "git_commit": "23989de",
+  "date": "2026-12-13T06:24:42"
+}

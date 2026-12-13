@@ -1,0 +1,25 @@
+{
+  "stage": "2a",
+  "engine": "sglang",
+  "engine_version": "1.0.0",
+  "xgrammar": "0.2.7",
+  "llguidance": "1.9.1",
+  "torch": "2.14.1+cu130",
+  "gpu": "Tesla T4, 15360 MiB, 580.82.07",
+  "python": "3.13.18",
+  "model": "Qwen/Qwen2.5-3B-Instruct",
+  "awq_model": "Qwen/Qwen2.5-3B-Instruct-AWQ",
+  "dtype": "float16",
+  "precision": "fp16",
+  "max_len": 8192,
+  "vram_budget_gb": 9.4,
+  "kv_tokens_cap": 87552,
+  "awq_kv_tokens_cap": 182096,
+  "grammar_backends": [
+    "xgrammar",
+    "llguidance"
+  ],
+  "server_cmd_example": "python3 -m sglang.launch_server --model-path Qwen/Qwen2.5-3B-Instruct-AWQ --port 30000 --context-length 8192 --dtype float16 --enable-metrics --enable-cache-report --grammar-backend xgrammar --max-total-tokens 182096",
+  "git_commit": "23989de",
+  "date": "2026-12-13T05:57:37"
+}
