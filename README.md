@@ -246,3 +246,7 @@ For real GPU runs, open [`colab_runner.ipynb`](colab_runner.ipynb) on a T4 (or L
 - Continuum, multi-turn agent session scheduling: [arXiv:2511.02230](https://arxiv.org/abs/2511.02230)
 - Two-Axis constrained-decoding evaluation ("Hollow Rescue"): [arXiv:2609.23742](https://arxiv.org/abs/2609.23742)
 - [SGLang](https://github.com/sgl-project/sglang) · [vLLM](https://github.com/vllm-project/vllm) · [xgrammar](https://github.com/mlc-ai/xgrammar) · [llguidance](https://github.com/guidance-ai/llguidance)
+
+## License
+
+[MIT](LICENSE)
