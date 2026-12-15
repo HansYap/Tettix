@@ -6,7 +6,7 @@
   <img src="docs/replay_stage0.png" width="49%" alt="replay.html, Stage 0: raw server with 0.2% cache reuse, red VRAM pressure, 249.2s average agent finish">
   <img src="docs/replay_stage3.png" width="49%" alt="replay.html, Stage 3: full stack with 93-95% cache reuse, 10% VRAM, 43.4s average agent finish">
 </p>
-<p align="center"><strong><a href="https://tettix.hans-yapweihan.workers.dev">▶ Live demo</a></strong></p>
+<p align="center"><strong><a href="https://tettix.pages.dev">▶ Live demo</a></strong></p>
 <p align="center"><em><a href="replay.html"><code>replay.html</code></a> replaying real T4 traces. Left: the raw server (249.2s average agent finish). Right: the full optimized stack (43.4s).</em></p>
 
 **Stack:** 1× NVIDIA Tesla T4 (15 GB, Turing `sm_75`, capped at a 9.4 GB weights + KV budget) · `Qwen/Qwen2.5-3B-Instruct` (FP16 and INT4 AWQ) · SGLang `1.0.0` vs vLLM `0.35.0` · stdlib-only Go proxy · strict OpenAI `json_schema` (`xgrammar` / `llguidance`) · deterministic Two-Axis evals · single-file Three.js + Web Audio replay.
@@ -197,7 +197,7 @@ A single self-contained HTML file built with Three.js `InstancedMesh` and proced
 
 Each of the 64 agents is a triangle that evolves from Turn 0 to Turn 2. The agents move through 16 dock platforms (the GPU slots), and 32 pillars track the real KV-cache timeline. In Stage 3 you can click the core to open a 3D CUDA-graph view that contrasts eager fallback (bs ≤ 8) with full capture (bs 32). The replay leaves out engine names, vLLM and the rejected levers on purpose; this README covers them.
 
-**Live:** [tettix.hans-yapweihan.workers.dev](https://tettix.hans-yapweihan.workers.dev), or open `replay.html` locally in any modern browser.
+**Live:** [tettix.pages.dev](https://tettix.pages.dev), or open `replay.html` locally in any modern browser.
 
 ---
 
