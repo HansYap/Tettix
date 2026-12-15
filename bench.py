@@ -1,4 +1,4 @@
-"""Tyranid Module 3: Async streaming benchmark runner (vLLM, SGLang, and local mock_server).
+"""Tettix Module 3: Async streaming benchmark runner (vLLM, SGLang, and local mock_server).
 
 Offline check (no installs):  python3 bench.py --check
 Live run against mock:        python3 bench.py --url http://127.0.0.1:8000 --run-id mock_clean
@@ -492,12 +492,12 @@ def _run_offline_check() -> None:
 
 
 if __name__ == "__main__":
-    p = argparse.ArgumentParser(description="Tyranid async streaming benchmark client")
+    p = argparse.ArgumentParser(description="Tettix async streaming benchmark client")
     p.add_argument("--check", action="store_true", help="Run offline unit tests on TODO blanks")
     p.add_argument("--url", default="http://127.0.0.1:8000", help="Server base URL")
     p.add_argument("--run-id", default="local_test", help="Output filename prefix under results/")
     p.add_argument("--engine", default="mock", help="Engine label (mock, vllm, sglang)")
-    p.add_argument("--model", default="Qwen/Qwen2.5-7B-Instruct", help="Model name sent in API payload")
+    p.add_argument("--model", default="Qwen/Qwen2.5-3B-Instruct", help="Model name sent in API payload")
     p.add_argument("--precision", default="fp16", help="Precision label (fp16, fp8, int4)")
     p.add_argument("--mode", choices=["load", "eval"], default="load")
     p.add_argument("--sessions", type=int, default=8)

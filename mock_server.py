@@ -1,4 +1,4 @@
-"""Tyranid Module 2: Tiny local mock OpenAI SSE server (0 GPU units, pure Python stdlib).
+"""Tettix Module 2: Tiny local mock OpenAI SSE server (0 GPU units, pure Python stdlib).
 
 Imitates how vLLM and SGLang behave over HTTP so we can build, test, and break
 our benchmark runner locally before spending Colab Pro GPU credits.
@@ -181,7 +181,7 @@ def _run_offline_check() -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Tyranid local mock OpenAI SSE server")
+    parser = argparse.ArgumentParser(description="Tettix local mock OpenAI SSE server")
     parser.add_argument("--check", action="store_true", help="Run offline unit tests on TODO blanks")
     parser.add_argument("--port", type=int, default=8000, help="Port to listen on (default: 8000)")
     parser.add_argument("--fail-rate", type=float, default=0.0, help="Fraction of requests returning HTTP 500 (0.0-1.0)")

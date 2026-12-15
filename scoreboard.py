@@ -1,4 +1,4 @@
-"""Tyranid Module 4: A1 Inference Scoreboard & Waterfall Charts.
+"""Tettix Module 4: A1 Inference Scoreboard & Waterfall Charts.
 
 Reads any results folder (*_meta.json, *.jsonl, *_timeline.jsonl) read-only and outputs:
   - Terminal table + scoreboard.md + scoreboard.csv
@@ -290,7 +290,7 @@ def render_charts(rows: list[dict[str, Any]], out_dir: Path) -> None:
     ax.set_xticks(x)
     ax.set_xticklabels(labels, rotation=20, ha="right")
     ax.set_ylabel("Latency (ms)")
-    ax.set_title("Tyranid TTFT Latency Waterfall (p50 vs p99)")
+    ax.set_title("Tettix TTFT Latency Waterfall (p50 vs p99)")
     ax.grid(axis="y", linestyle="--", alpha=0.35)
     ax.legend()
     fig.tight_layout()
@@ -381,7 +381,7 @@ def _run_offline_check() -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Tyranid A1 Inference Scoreboard & Waterfall Charts")
+    p = argparse.ArgumentParser(description="Tettix A1 Inference Scoreboard & Waterfall Charts")
     p.add_argument("--check", action="store_true", help="Run offline unit tests on TODO blanks")
     p.add_argument("--dir", dest="results_dir", default="results/2026-12-08_T4_vram9.4g", help="Results directory")
     p.add_argument("--gpu-usd-hr", type=float, default=0.35, help="Cloud GPU hourly rate for $/1M tok (T4 ~$0.35/hr)")

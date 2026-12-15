@@ -54,7 +54,7 @@ type Scheduler struct {
 // NewScheduler initializes a bounded scheduler with safe defaults.
 func NewScheduler(cfg SchedulerConfig) *Scheduler {
 	if cfg.MaxInFlight <= 0 {
-		cfg.MaxInFlight = 12
+		cfg.MaxInFlight = 16
 	}
 	if cfg.MaxQueue < 0 {
 		cfg.MaxQueue = 0

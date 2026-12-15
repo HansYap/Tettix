@@ -8,7 +8,7 @@ import (
 )
 
 func TestHoistVolatilePrefix_SabotagedPair(t *testing.T) {
-	baseSys := "You are Tyranid-SRE, an autonomous AI platform incident-response agent."
+	baseSys := "You are Tettix-SRE, an autonomous AI platform incident-response agent."
 	user0 := "Alert fired: llm-gateway in ap-southeast-1 hit p99=500ms (SLO 250ms)."
 
 	turn0 := map[string]any{
@@ -103,7 +103,7 @@ func TestHoistVolatilePrefix_SabotagedPair(t *testing.T) {
 
 func TestHoistVolatilePrefix_EdgeCases(t *testing.T) {
 	// 1. Clean prompt should not be rewritten.
-	cleanRaw := []byte(`{"messages":[{"role":"system","content":"You are Tyranid-SRE."},{"role":"user","content":"hi"}]}`)
+	cleanRaw := []byte(`{"messages":[{"role":"system","content":"You are Tettix-SRE."},{"role":"user","content":"hi"}]}`)
 	res, err := CanonicalizeRequest(cleanRaw, "custom-sess")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -113,7 +113,7 @@ func TestHoistVolatilePrefix_EdgeCases(t *testing.T) {
 	}
 
 	// 2. System-only prompt (no user message): must NOT silently drop the volatile line.
-	sysOnly := []byte(`{"messages":[{"role":"system","content":"s00_t00@2026-12-06T12:00:00+00:00\nYou are Tyranid-SRE."}]}`)
+	sysOnly := []byte(`{"messages":[{"role":"system","content":"s00_t00@2026-12-06T12:00:00+00:00\nYou are Tettix-SRE."}]}`)
 	res2, err := CanonicalizeRequest(sysOnly, "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)

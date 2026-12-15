@@ -174,10 +174,10 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 func main() {
 	listenAddr := flag.String("listen", ":8080", "Address for proxy to listen on")
 	upstreamRaw := flag.String("upstream", "http://127.0.0.1:8000", "Upstream LLM engine URL")
-	maxInFlight := flag.Int("max-inflight", 12, "Max concurrent requests forwarded to upstream GPU")
+	maxInFlight := flag.Int("max-inflight", 16, "Max concurrent requests forwarded to upstream GPU (Stage 1b/2 tuned value)")
 	maxQueue := flag.Int("max-queue", 64, "Max waiting requests before HTTP 429 backpressure")
 	sessionTTL := flag.Duration("session-ttl", 30*time.Second, "Continuum TTL for warm session KV cache")
-	agingPerSec := flag.Float64("aging-per-sec", 25.0, "Priority points gained per second waited")
+	agingPerSec := flag.Float64("aging-per-sec", 3.0, "Priority points gained per second waited (3.0 keeps a warm Turn-1 ahead of a new Turn-0 for 50s)")
 	disableCanon := flag.Bool("disable-canonicalize", false, "Disable prompt canonicalization (A/B toggle)")
 	disablePrio := flag.Bool("disable-priority", false, "Disable Continuum priority and use FIFO (A/B toggle)")
 	flag.Parse()
@@ -214,7 +214,7 @@ func main() {
 	}()
 
 	log.Printf(
-		"Tyranid Layer-1 Proxy listening on %s -> %s (max_inflight=%d, max_queue=%d, ttl=%s, canonicalize=%v, priority=%v)",
+		"Tettix Layer-1 Proxy listening on %s -> %s (max_inflight=%d, max_queue=%d, ttl=%s, canonicalize=%v, priority=%v)",
 		*listenAddr, upstreamURL.String(), *maxInFlight, *maxQueue, *sessionTTL, !*disableCanon, !*disablePrio,
 	)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

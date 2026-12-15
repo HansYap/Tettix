@@ -1,4 +1,4 @@
-"""Tyranid Module 1: Synthetic multi-turn agent workload, strict JSON schema, and Phase 3 eval grader.
+"""Tettix Module 1: Synthetic multi-turn agent workload, strict JSON schema, and Phase 3 eval grader.
 
 Zero third-party dependencies — runs 100% locally (0 Colab GPU units).
 Run offline check:  python3 workload.py --check
@@ -486,7 +486,7 @@ def _print_summary() -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Tyranid synthetic agent workload")
+    parser = argparse.ArgumentParser(description="Tettix synthetic agent workload")
     parser.add_argument("--check", action="store_true", help="Run offline unit tests on TODO blanks")
     parser.add_argument("--summary", action="store_true", help="Print prompt size & workload stats")
     args = parser.parse_args()
